@@ -84,6 +84,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import com.driver.patcher.core.DetectedImageInfo
 import com.driver.patcher.core.Ext4SizeMode
 import com.driver.patcher.core.Ft8725OcPatcher
 import com.driver.patcher.core.OutputFsMode
@@ -247,6 +248,8 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
     var outputUri by remember(profile) { mutableStateOf<Uri?>(null) }
     var inputName by remember(profile) { mutableStateOf("") }
     var outputName by remember(profile) { mutableStateOf("") }
+    var detectedInfo by remember(profile) { mutableStateOf<DetectedImageInfo?>(null) }
+    var detecting by remember(profile) { mutableStateOf(false) }
     var busy by remember(profile) { mutableStateOf(false) }
     val logLines = remember(profile) { mutableStateListOf<String>() }
 
@@ -259,6 +262,12 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
     var ext4SizeMode by remember(profile) { mutableStateOf(Ext4SizeMode.TIGHT) }
     var outputSparse by remember(profile) { mutableStateOf(false) }
     var compressionMenuOpen by remember(profile) { mutableStateOf(false) }
+
+    val effectiveFs: String? = when (outputFs) {
+        OutputFsMode.EROFS -> "erofs"
+        OutputFsMode.EXT4 -> "ext4"
+        OutputFsMode.AUTO -> detectedInfo?.takeIf { !it.isSparse && (it.fs == "erofs" || it.fs == "ext4") }?.fs
+    }
 
     val defaultOutName = "vendor_a75_${profile.id}.img"
 
@@ -274,6 +283,28 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
         }
         inputUri = uri
         inputName = displayName(context, uri)
+        outputFs = OutputFsMode.AUTO
+        detectedInfo = null
+        detecting = true
+        activity.lifecycleScope.launch {
+            val info = withContext(Dispatchers.IO) {
+                runCatching { VendorPatcher(context).inspectHeader(uri) }.getOrNull()
+            }
+            if (inputUri == uri) {
+                detectedInfo = info
+                detecting = false
+                if (info != null) {
+                    val sz = if (info.sizeBytes > 0) " (${String.format("%.2f MiB", info.sizeBytes / (1024.0 * 1024.0))})" else ""
+                    val desc = when {
+                        info.isSparse -> "SPARSE (konversi ke raw dulu di PC)"
+                        info.fs == "erofs" -> "EROFS"
+                        info.fs == "ext4" -> "EXT4"
+                        else -> "tidak dikenal"
+                    }
+                    logLines.add("Cek partisi: $desc$sz")
+                }
+            }
+        }
     }
 
     val pickOutput = rememberLauncherForActivityResult(
@@ -353,6 +384,39 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                         )
                     },
                 )
+                if (detecting) {
+                    Text(
+                        text = "Memeriksa jenis partisi...",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    detectedInfo?.let { info ->
+                        val sizeText = if (info.sizeBytes > 0) {
+                            " · " + String.format("%.2f MiB", info.sizeBytes / (1024.0 * 1024.0))
+                        } else {
+                            ""
+                        }
+                        val labelText = when {
+                            info.isSparse -> "Partisi terdeteksi: SPARSE$sizeText (konversi ke raw dulu di PC)"
+                            info.fs == "erofs" -> "Partisi terdeteksi: EROFS$sizeText"
+                            info.fs == "ext4" -> "Partisi terdeteksi: EXT4$sizeText"
+                            else -> "Partisi terdeteksi: tidak dikenal$sizeText"
+                        }
+                        val tint = if (info.isSparse || info.fs == "unknown") {
+                            Color(0xFFE07A5F)
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Text(
+                            text = labelText,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = tint,
+                        )
+                    }
+                }
                 FileRow(
                     label = "Output vendor.img",
                     value = outputName,
@@ -416,6 +480,11 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("Output filesystem", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                        val autoLabel = when (detectedInfo?.takeIf { !it.isSparse && (it.fs == "erofs" || it.fs == "ext4") }?.fs) {
+                            "erofs" -> "Auto (EROFS)"
+                            "ext4" -> "Auto (ext4)"
+                            else -> "Auto"
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             OutputFsMode.entries.forEach { mode ->
                                 FilterChip(
@@ -425,7 +494,7 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                                     label = {
                                         Text(
                                             when (mode) {
-                                                OutputFsMode.AUTO -> "Auto"
+                                                OutputFsMode.AUTO -> autoLabel
                                                 OutputFsMode.EROFS -> "EROFS"
                                                 OutputFsMode.EXT4 -> "ext4"
                                             },
@@ -438,45 +507,104 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                                 )
                             }
                         }
-                        if (outputFs == OutputFsMode.EROFS) {
+                        if (outputFs == OutputFsMode.EROFS && detectedInfo?.fs == "ext4") {
                             Text(
                                 text = "Mengonversi ext4 ke EROFS terkompresi. Pastikan kernel & fstab mendukung EROFS di /vendor.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else if (outputFs == OutputFsMode.EXT4 && detectedInfo?.fs == "erofs") {
+                            Text(
+                                text = "Mengonversi EROFS ke ext4. Pastikan kernel & fstab mendukung ext4 di /vendor.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
 
-                    if (outputFs != OutputFsMode.EROFS) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("ext4 ukuran / headroom", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                    when (effectiveFs) {
+                        "ext4" -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("ext4 ukuran / headroom", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                                Text(
+                                    text = "ext4 tidak mendukung kompresi filesystem. Mode Minimal menjalankan e2fsck -fy, tune2fs -m 0, dan resize2fs -M.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Ext4SizeMode.entries.forEach { mode ->
+                                        FilterChip(
+                                            selected = ext4SizeMode == mode,
+                                            enabled = !busy,
+                                            onClick = { ext4SizeMode = mode },
+                                            label = {
+                                                Text(
+                                                    when (mode) {
+                                                        Ext4SizeMode.TIGHT -> "Minimal"
+                                                        Ext4SizeMode.NORMAL -> "Normal"
+                                                        Ext4SizeMode.ROOMY -> "Lega"
+                                                    },
+                                                )
+                                            },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        "erofs" -> {
+                            ExposedDropdownMenuBox(
+                                expanded = compressionMenuOpen,
+                                onExpandedChange = { compressionMenuOpen = !compressionMenuOpen },
+                            ) {
+                                OutlinedTextField(
+                                    value = compressionAlgo,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text("EROFS compression") },
+                                    trailingIcon = {
+                                        ExposedDropdownMenuDefaults.TrailingIcon(expanded = compressionMenuOpen)
+                                    },
+                                    modifier = Modifier.menuAnchor().fillMaxWidth(),
+                                )
+                                DropdownMenu(
+                                    expanded = compressionMenuOpen,
+                                    onDismissRequest = { compressionMenuOpen = false },
+                                ) {
+                                    EROFS_COMPRESSORS.forEach { algo ->
+                                        DropdownMenuItem(
+                                            text = { Text(algo) },
+                                            onClick = {
+                                                compressionAlgo = algo
+                                                compressionMenuOpen = false
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
+                            Column {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Level", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                    Text(compressionLevel.toInt().toString())
+                                }
+                                Slider(
+                                    value = compressionLevel,
+                                    onValueChange = { compressionLevel = it },
+                                    valueRange = 0f..9f,
+                                    steps = 8,
+                                )
+                            }
+                        }
+                        else -> {
                             Text(
-                                text = "ext4 tidak mendukung kompresi filesystem. Mode Hemat memakai +2% dan -m 0 agar ukuran tidak membengkak.",
+                                text = "Pilih input vendor.img terlebih dahulu agar opsi kompresi menyesuaikan format partisi (ext4 / EROFS).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Ext4SizeMode.entries.forEach { mode ->
-                                    FilterChip(
-                                        selected = ext4SizeMode == mode,
-                                        enabled = !busy,
-                                        onClick = { ext4SizeMode = mode },
-                                        label = {
-                                            Text(
-                                                when (mode) {
-                                                    Ext4SizeMode.TIGHT -> "Hemat"
-                                                    Ext4SizeMode.NORMAL -> "Normal"
-                                                    Ext4SizeMode.ROOMY -> "Lega"
-                                                },
-                                            )
-                                        },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                                        ),
-                                    )
-                                }
-                            }
                         }
                     }
 
@@ -499,49 +627,6 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                                 selectedContainerColor = MaterialTheme.colorScheme.primary,
                                 selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
                             ),
-                        )
-                    }
-
-                    ExposedDropdownMenuBox(
-                        expanded = compressionMenuOpen,
-                        onExpandedChange = { compressionMenuOpen = !compressionMenuOpen },
-                    ) {
-                        OutlinedTextField(
-                            value = compressionAlgo,
-                            onValueChange = {},
-                            readOnly = true,
-                            label = { Text("EROFS compression") },
-                            trailingIcon = {
-                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = compressionMenuOpen)
-                            },
-                            modifier = Modifier.menuAnchor().fillMaxWidth(),
-                        )
-                        DropdownMenu(
-                            expanded = compressionMenuOpen,
-                            onDismissRequest = { compressionMenuOpen = false },
-                        ) {
-                            EROFS_COMPRESSORS.forEach { algo ->
-                                DropdownMenuItem(
-                                    text = { Text(algo) },
-                                    onClick = {
-                                        compressionAlgo = algo
-                                        compressionMenuOpen = false
-                                    },
-                                )
-                            }
-                        }
-                    }
-
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Level", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                            Text(compressionLevel.toInt().toString())
-                        }
-                        Slider(
-                            value = compressionLevel,
-                            onValueChange = { compressionLevel = it },
-                            valueRange = 0f..9f,
-                            steps = 8,
                         )
                     }
 

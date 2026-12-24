@@ -63,14 +63,23 @@ export function DriverTab({ profile, compressors, onProfileUpdated }: DriverTabP
   const handleFilePicked = async (file: File | null) => {
     if (!file) return;
     setInputFile(file);
+    setOutputFs("auto");
     setResult(null);
     setErrorMsg(null);
     try {
-      setHeaderInfo(await inspectImageHeader(file));
+      const info = await inspectImageHeader(file);
+      setHeaderInfo(info);
     } catch {
       setHeaderInfo(null);
     }
   };
+
+  const detectedRawFs =
+    headerInfo && !headerInfo.isSparse && (headerInfo.fs === "erofs" || headerInfo.fs === "ext4")
+      ? headerInfo.fs
+      : null;
+  const effectiveFs: "erofs" | "ext4" | null =
+    outputFs === "erofs" ? "erofs" : outputFs === "ext4" ? "ext4" : detectedRawFs;
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -302,12 +311,26 @@ export function DriverTab({ profile, compressors, onProfileUpdated }: DriverTabP
             </button>
           </div>
           {inputFile && (
-            <div className="mt-1.5 flex flex-wrap gap-x-4 text-[11px] font-mono text-[var(--muted)]">
+            <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-[var(--muted)]">
               <span>size: {formatBytes(inputFile.size)}</span>
               {headerInfo && (
                 <>
-                  <span>sparse: {headerInfo.isSparse ? "yes" : "no (raw)"}</span>
-                  <span>fs: {headerInfo.isSparse ? "auto after de-sparse" : headerInfo.fs.toUpperCase()}</span>
+                  <span>
+                    partisi:{" "}
+                    <strong
+                      className={
+                        headerInfo.isSparse || headerInfo.fs === "unknown"
+                          ? "text-[var(--warn-fg)]"
+                          : "text-[var(--ok-fg)]"
+                      }
+                    >
+                      {headerInfo.isSparse
+                        ? "SPARSE (de-sparse otomatis)"
+                        : headerInfo.fs === "erofs" || headerInfo.fs === "ext4"
+                          ? headerInfo.fs.toUpperCase()
+                          : "TIDAK DIKENAL"}
+                    </strong>
+                  </span>
                 </>
               )}
             </div>
@@ -385,7 +408,10 @@ export function DriverTab({ profile, compressors, onProfileUpdated }: DriverTabP
               <div className="flex flex-wrap gap-1.5">
                 {(
                   [
-                    { value: "auto", label: "Auto (ikut input)" },
+                    {
+                      value: "auto",
+                      label: detectedRawFs ? `Auto (${detectedRawFs === "erofs" ? "EROFS" : "ext4"})` : "Auto (ikut input)",
+                    },
                     { value: "erofs", label: "EROFS (kompresi)" },
                     { value: "ext4", label: "ext4 (tanpa kompresi)" },
                   ] as const
@@ -405,14 +431,19 @@ export function DriverTab({ profile, compressors, onProfileUpdated }: DriverTabP
                   </button>
                 ))}
               </div>
-              {outputFs === "erofs" && (
+              {outputFs === "erofs" && detectedRawFs === "ext4" && (
                 <p className="mt-1 text-[11px] text-[var(--muted)]">
                   Mengonversi ext4 ke EROFS terkompresi. Pastikan kernel &amp; fstab mendukung EROFS di /vendor.
                 </p>
               )}
+              {outputFs === "ext4" && detectedRawFs === "erofs" && (
+                <p className="mt-1 text-[11px] text-[var(--muted)]">
+                  Mengonversi EROFS ke ext4. Pastikan kernel &amp; fstab mendukung ext4 di /vendor.
+                </p>
+              )}
             </div>
 
-            {outputFs !== "erofs" && (
+            {effectiveFs === "ext4" && (
               <div>
                 <label className="block text-xs font-semibold mb-1">ext4 ukuran / headroom</label>
                 <select
@@ -421,13 +452,55 @@ export function DriverTab({ profile, compressors, onProfileUpdated }: DriverTabP
                   onChange={(e) => setExt4SizeMode(e.target.value as "tight" | "normal" | "roomy")}
                   className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--entry-bg)] text-[var(--entry-fg)] text-xs"
                 >
-                  <option value="tight">Hemat (+2%, -m 0, inode ketat)</option>
+                  <option value="tight">Minimal (e2fsck + tune2fs -m 0 + resize2fs -M)</option>
                   <option value="normal">Normal (+5%, -m 0)</option>
                   <option value="roomy">Lega (+15%)</option>
                 </select>
                 <p className="mt-1 text-[11px] text-[var(--muted)]">
-                  ext4 tidak mendukung kompresi filesystem bawaan.
+                  ext4 tidak mendukung kompresi filesystem bawaan; Minimal mengecilkan image ke batas minimum.
                 </p>
+              </div>
+            )}
+
+            {effectiveFs === "erofs" && (
+              <>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">EROFS compression</label>
+                  <select
+                    disabled={busy}
+                    value={compression}
+                    onChange={(e) => setCompression(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--entry-bg)] text-[var(--entry-fg)] font-mono text-xs"
+                  >
+                    {compressors.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <div className="flex justify-between text-xs mb-1">
+                    <span className="font-semibold">Level</span>
+                    <span className="font-mono text-[var(--muted)]">{level === 0 ? "0 (default)" : level}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={9}
+                    value={level}
+                    onChange={(e) => setLevel(Number(e.target.value))}
+                    className="w-full accent-[var(--accent)]"
+                  />
+                </div>
+              </>
+            )}
+
+            {effectiveFs === null && (
+              <div className="sm:col-span-2 text-[11px] text-[var(--muted)]">
+                {headerInfo?.isSparse
+                  ? "Image SPARSE akan di-de-sparse terlebih dahulu saat patch; opsi kompresi menyesuaikan format partisi di dalamnya."
+                  : "Pilih input vendor.img terlebih dahulu agar opsi kompresi menyesuaikan format partisi (ext4 / EROFS)."}
               </div>
             )}
 
@@ -443,36 +516,6 @@ export function DriverTab({ profile, compressors, onProfileUpdated }: DriverTabP
                 <option value="true">Sparse (hapus ruang kosong)</option>
                 <option value="false">Raw</option>
               </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold mb-1">EROFS compression</label>
-              <select
-                disabled={busy}
-                value={compression}
-                onChange={(e) => setCompression(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--entry-bg)] text-[var(--entry-fg)] font-mono text-xs"
-              >
-                {compressors.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <div className="flex justify-between text-xs mb-1">
-                <span className="font-semibold">Level</span>
-                <span className="font-mono text-[var(--muted)]">{level === 0 ? "0 (default)" : level}</span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={9}
-                value={level}
-                onChange={(e) => setLevel(Number(e.target.value))}
-                className="w-full accent-[var(--accent)]"
-              />
             </div>
             <div className="sm:col-span-2">
               <label className="block text-xs font-semibold mb-1">Fixed UTC timestamp</label>

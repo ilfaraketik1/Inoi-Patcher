@@ -122,13 +122,18 @@ val nativeBinaryRenames = mapOf(
     "mke2fs" to "libmke2fs.so",
     "e2fsdroid" to "libe2fsdroid.so",
     "img2simg" to "libimg2simg.so",
+    "e2fsck" to "libe2fsck.so",
+    "resize2fs" to "libresize2fs.so",
+    "tune2fs" to "libtune2fs.so",
 )
 
 val prepareNativeBinaries = tasks.register<Copy>("prepareNativeBinaries") {
     from(nativeBinariesSrc) {
         for ((src, dst) in nativeBinaryRenames) {
-            include(src)
-            rename(src, dst)
+            if (nativeBinariesSrc.resolve(src).exists()) {
+                include(src)
+                rename(src, dst)
+            }
         }
     }
     into(nativeBinariesDst)

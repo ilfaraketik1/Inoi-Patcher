@@ -2,6 +2,7 @@ package com.driver.patcher.core
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -40,7 +41,7 @@ enum class OutputFsMode(val id: String, val label: String) {
 }
 
 enum class Ext4SizeMode(val id: String, val label: String) {
-    TIGHT("tight", "Hemat (+2%, -m 0)"),
+    TIGHT("tight", "Minimal (resize2fs -M)"),
     NORMAL("normal", "Normal (+5%, -m 0)"),
     ROOMY("roomy", "Lega (+15%)"),
 }
@@ -71,6 +72,12 @@ data class VendorPatchResult(
     val selinuxRulesAdded: Int,
 )
 
+data class DetectedImageInfo(
+    val isSparse: Boolean,
+    val fs: String,
+    val sizeBytes: Long,
+)
+
 class PatchException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
 class VendorPatcher(private val context: Context) {
@@ -84,6 +91,36 @@ class VendorPatcher(private val context: Context) {
 
     suspend fun preparePayloadAsync(profile: PayloadProfile) {
         withContext(Dispatchers.IO) { extractProfileAssets(profile) }
+    }
+
+    fun inspectHeader(uri: Uri): DetectedImageInfo {
+        var size = -1L
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (idx >= 0 && !c.isNull(idx)) size = c.getLong(idx)
+                }
+            }
+        }
+        val head = ByteArray(4096)
+        var readTotal = 0
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            while (readTotal < head.size) {
+                val r = input.read(head, readTotal, head.size - readTotal)
+                if (r <= 0) break
+                readTotal += r
+            }
+        } ?: throw IOException("Unable to open input URI: $uri")
+        if (readTotal < 1082) {
+            return DetectedImageInfo(isSparse = false, fs = "unknown", sizeBytes = size)
+        }
+        val parsed = detectFromHeader(head)
+        return DetectedImageInfo(
+            isSparse = parsed.isSparse,
+            fs = parsed.fs,
+            sizeBytes = size,
+        )
     }
 
     fun run(
@@ -245,7 +282,7 @@ class VendorPatcher(private val context: Context) {
                 val tightInodes = maxOf(entryCount + 128, 256)
                 val inodeTableBytes = tightInodes.toLong() * 256L
                 var extraHeadroom = when (pack.ext4SizeMode) {
-                    Ext4SizeMode.TIGHT -> maxOf(ceil(allocatedBytes * 0.02).toLong(), 4L * 1024L * 1024L) + inodeTableBytes
+                    Ext4SizeMode.TIGHT -> maxOf(ceil(allocatedBytes * 0.05).toLong(), 8L * 1024L * 1024L) + inodeTableBytes
                     Ext4SizeMode.NORMAL -> maxOf(ceil(allocatedBytes * 0.05).toLong(), 8L * 1024L * 1024L)
                     Ext4SizeMode.ROOMY -> maxOf(ceil(allocatedBytes * 0.15).toLong(), 16L * 1024L * 1024L)
                 }
@@ -267,12 +304,6 @@ class VendorPatcher(private val context: Context) {
                             "blocks=$blocks, ${finalBytes / (1024L * 1024L)} MiB" +
                             (if (attempt > 0) ", retry" else "") + ")",
                     )
-                    if (finalBytes > origSize) {
-                        log(
-                            "  WARNING: repacked ext4 (${finalBytes / (1024L * 1024L)} MiB) is larger than " +
-                                "input (${origSize / (1024L * 1024L)} MiB)",
-                        )
-                    }
                     if (outRaw.exists()) outRaw.delete()
                     val mkfsArgs = mutableListOf(
                         "-t", "ext4",
@@ -307,6 +338,16 @@ class VendorPatcher(private val context: Context) {
                         }
                         e2Args.addAll(listOf("-a", "/vendor", outRaw.absolutePath))
                         runTool("libe2fsdroid.so", e2Args, log)
+                        if (pack.ext4SizeMode == Ext4SizeMode.TIGHT) {
+                            shrinkExt4Image(outRaw, log)
+                        }
+                        val postBytes = outRaw.length()
+                        if (postBytes > origSize) {
+                            log(
+                                "  WARNING: final ext4 (${postBytes / (1024L * 1024L)} MiB) is larger than " +
+                                    "input (${origSize / (1024L * 1024L)} MiB)",
+                            )
+                        }
                         packedOk = true
                         break
                     } catch (err: Exception) {
@@ -382,7 +423,18 @@ class VendorPatcher(private val context: Context) {
             throw PatchException("Input image is too small (${file.length()} bytes).")
         }
         val head = ByteArray(4096)
-        file.inputStream().use { it.read(head) }
+        var readTotal = 0
+        file.inputStream().use { input ->
+            while (readTotal < head.size) {
+                val r = input.read(head, readTotal, head.size - readTotal)
+                if (r <= 0) break
+                readTotal += r
+            }
+        }
+        return detectFromHeader(head)
+    }
+
+    private fun detectFromHeader(head: ByteArray): ImageInfo {
         val isSparse =
             head[0] == 0x3a.toByte() &&
                 head[1] == 0xff.toByte() &&
@@ -607,7 +659,33 @@ class VendorPatcher(private val context: Context) {
         return written.size to appended.size
     }
 
+    private fun shrinkExt4Image(image: File, log: (String) -> Unit) {
+        val e2fsck = File(nativeBinDir, "libe2fsck.so")
+        val tune2fs = File(nativeBinDir, "libtune2fs.so")
+        val resize2fs = File(nativeBinDir, "libresize2fs.so")
+        if (!e2fsck.exists() || !tune2fs.exists() || !resize2fs.exists()) {
+            log("  NOTE: e2fsck/tune2fs/resize2fs not bundled; skipping resize2fs -M shrink")
+            return
+        }
+        val before = image.length()
+        log("  shrinking ext4 (e2fsck -fy -> tune2fs -m 0 -> resize2fs -M)")
+        runToolAllowCodes("libe2fsck.so", listOf("-fy", image.absolutePath), setOf(0, 1), log)
+        runTool("libtune2fs.so", listOf("-m", "0", image.absolutePath), log)
+        runTool("libresize2fs.so", listOf("-M", image.absolutePath), log)
+        val after = image.length()
+        log("  shrunk ext4: ${before / (1024L * 1024L)} MiB -> ${after / (1024L * 1024L)} MiB")
+    }
+
     private fun runTool(libName: String, args: List<String>, log: (String) -> Unit) {
+        runToolAllowCodes(libName, args, setOf(0), log)
+    }
+
+    private fun runToolAllowCodes(
+        libName: String,
+        args: List<String>,
+        allowedCodes: Set<Int>,
+        log: (String) -> Unit,
+    ): Int {
         val bin = File(nativeBinDir, libName)
         if (!bin.exists()) throw PatchException("Native tool missing: $libName")
         val cmd = listOf(bin.absolutePath) + args
@@ -618,7 +696,8 @@ class VendorPatcher(private val context: Context) {
             if (clean.isNotBlank()) log("  $clean")
         }
         val exit = process.waitFor()
-        if (exit != 0) throw PatchException("$libName exited with status $exit")
+        if (exit !in allowedCodes) throw PatchException("$libName exited with status $exit")
+        return exit
     }
 
     private fun copyUriToFile(uri: Uri, dest: File) {

@@ -177,8 +177,9 @@ function findInPath(binName: string): string | null {
     const candidate = path.join(dir, binName);
     if (fs.existsSync(candidate)) return candidate;
   }
-  if (binName === "debugfs" && fs.existsSync("/usr/sbin/debugfs")) {
-    return "/usr/sbin/debugfs";
+  const sbinCandidate = path.join("/usr/sbin", binName);
+  if (fs.existsSync(sbinCandidate)) {
+    return sbinCandidate;
   }
   return null;
 }
@@ -221,7 +222,12 @@ function detectImageFile(filePath: string): { isSparse: boolean; fs: "erofs" | "
   return { isSparse, fs: fsType, size: stat.size };
 }
 
-function runCommand(cmd: string, args: string[], log: (line: string) => void): Promise<void> {
+function runCommand(
+  cmd: string,
+  args: string[],
+  log: (line: string) => void,
+  allowedCodes: number[] = [0],
+): Promise<void> {
   return new Promise((resolve, reject) => {
     log(`$ ${path.basename(cmd)} ${args.join(" ")}`);
     const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -244,7 +250,7 @@ function runCommand(cmd: string, args: string[], log: (line: string) => void): P
     child.on("close", (code) => {
       const tail = stripAnsi(buffer);
       if (tail.trim()) log(`  ${tail.trim()}`);
-      if (code === 0) resolve();
+      if (code !== null && allowedCodes.includes(code)) resolve();
       else reject(new Error(`Command ${path.basename(cmd)} exited with status ${code}`));
     });
   });
@@ -497,6 +503,9 @@ app.get("/api/info", (_req: Request, res: Response) => {
       available: fs.existsSync(path.join(BIN_DIR, name)),
     }));
     tools.push({ name: "debugfs", available: findInPath("debugfs") !== null });
+    tools.push({ name: "e2fsck", available: findInPath("e2fsck") !== null });
+    tools.push({ name: "tune2fs", available: findInPath("tune2fs") !== null });
+    tools.push({ name: "resize2fs", available: findInPath("resize2fs") !== null });
 
     res.json({
       appName: "A75 Patcher",
@@ -733,7 +742,7 @@ app.post("/api/patch", upload.single("image"), async (req: Request, res: Respons
       const inodeTableBytes = tightInodes * 256;
       let extraHeadroom =
         ext4SizeMode === "tight"
-          ? Math.max(Math.ceil(allocatedBytes * 0.02), 4 * 1024 * 1024) + inodeTableBytes
+          ? Math.max(Math.ceil(allocatedBytes * 0.05), 8 * 1024 * 1024) + inodeTableBytes
           : ext4SizeMode === "normal"
             ? Math.max(Math.ceil(allocatedBytes * 0.05), 8 * 1024 * 1024)
             : Math.max(Math.ceil(allocatedBytes * 0.15), 16 * 1024 * 1024);
@@ -757,6 +766,22 @@ app.post("/api/patch", upload.single("image"), async (req: Request, res: Respons
           if (cannedCfg) e2Args.push("-C", cannedCfg);
           e2Args.push("-a", "/vendor", outRaw);
           await runCommand(resolveBin("e2fsdroid"), e2Args, log);
+          if (ext4SizeMode === "tight") {
+            const e2fsck = findInPath("e2fsck");
+            const tune2fs = findInPath("tune2fs");
+            const resize2fs = findInPath("resize2fs");
+            if (e2fsck && tune2fs && resize2fs) {
+              const beforeSz = fs.statSync(outRaw).size;
+              log("  shrinking ext4 (e2fsck -fy -> tune2fs -m 0 -> resize2fs -M)");
+              await runCommand(e2fsck, ["-fy", outRaw], log, [0, 1]);
+              await runCommand(tune2fs, ["-m", "0", outRaw], log);
+              await runCommand(resize2fs, ["-M", outRaw], log);
+              const afterSz = fs.statSync(outRaw).size;
+              log(`  shrunk ext4: ${(beforeSz / (1024 * 1024)).toFixed(2)} MiB -> ${(afterSz / (1024 * 1024)).toFixed(2)} MiB`);
+            } else {
+              log("  NOTE: e2fsck/tune2fs/resize2fs not found on PATH; skipping resize2fs -M shrink");
+            }
+          }
           packedOk = true;
           break;
         } catch (err) {
