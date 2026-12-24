@@ -1,26 +1,54 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds statically linked aarch64 e2fsck, resize2fs, and tune2fs from official
-# e2fsprogs v1.47.2 source so the Android APK can run:
-#   e2fsck -fy -> tune2fs -m 0 -> resize2fs -M
+# Builds statically linked Android bionic (NDK) aarch64 e2fsck, resize2fs, and tune2fs
+# from official e2fsprogs v1.47.2 source.
+# IMPORTANT: MUST use Android NDK bionic (NOT glibc gcc-aarch64-linux-gnu), because
+# Android app seccomp-bpf kills glibc binaries with SIGSYS (exit status 159).
 
 E2FSPROGS_VER="1.47.2"
+API_LEVEL="24"
 DEST_DIR="${1:-bin/Android/aarch64}"
 mkdir -p "${DEST_DIR}"
 DEST_ABS="$(cd "${DEST_DIR}" && pwd)"
 
 if [ -x "${DEST_ABS}/e2fsck" ] && [ -x "${DEST_ABS}/resize2fs" ] && [ -x "${DEST_ABS}/tune2fs" ]; then
-  echo "e2fsck, resize2fs, and tune2fs already exist in ${DEST_ABS}; skipping build."
-  exit 0
+  if command -v readelf >/dev/null 2>&1 && readelf -n "${DEST_ABS}/e2fsck" 2>/dev/null | grep -q "Android"; then
+    echo "Android NDK e2fsck, resize2fs, and tune2fs already exist in ${DEST_ABS}; skipping build."
+    exit 0
+  fi
+  echo "Existing e2fsprogs binaries are not Android NDK builds; rebuilding..."
 fi
 
-for cmd in aarch64-linux-gnu-gcc aarch64-linux-gnu-strip make curl tar file; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "ERROR: required command '$cmd' not found." >&2
+SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+if [ -z "${NDK_ROOT}" ] || [ ! -d "${NDK_ROOT}" ]; then
+  if [ -d "${SDK_ROOT}/ndk/26.1.10909125" ]; then
+    NDK_ROOT="${SDK_ROOT}/ndk/26.1.10909125"
+  elif [ -d "${SDK_ROOT}/ndk" ]; then
+    NDK_ROOT="$(find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+  fi
+fi
+
+if [ -z "${NDK_ROOT}" ] || [ ! -d "${NDK_ROOT}" ]; then
+  echo "ERROR: Android NDK not found. Install ndk;26.1.10909125 via sdkmanager." >&2
+  exit 1
+fi
+
+TOOLCHAIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+CC="${TOOLCHAIN}/aarch64-linux-android${API_LEVEL}-clang"
+AR="${TOOLCHAIN}/llvm-ar"
+RANLIB="${TOOLCHAIN}/llvm-ranlib"
+STRIP="${TOOLCHAIN}/llvm-strip"
+
+for tool in "$CC" "$AR" "$RANLIB" "$STRIP"; do
+  if [ ! -x "$tool" ]; then
+    echo "ERROR: NDK tool missing: $tool" >&2
     exit 1
   fi
 done
+
+echo "Using Android NDK: ${NDK_ROOT} (API ${API_LEVEL})"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
@@ -34,12 +62,17 @@ BUILD_DIR="${WORK}/build"
 mkdir -p "${BUILD_DIR}"
 cd "${BUILD_DIR}"
 
-echo "Configuring e2fsprogs v${E2FSPROGS_VER} (aarch64 static)..."
-CC=aarch64-linux-gnu-gcc \
+echo "Configuring e2fsprogs v${E2FSPROGS_VER} (Android aarch64 static bionic)..."
+CC="${CC}" \
+LD="${CC}" \
+AR="${AR}" \
+RANLIB="${RANLIB}" \
+STRIP="${STRIP}" \
 CFLAGS="-O2" \
 LDFLAGS="-static" \
+ac_cv_func_getmntinfo=no \
 "${WORK}/e2fsprogs-${E2FSPROGS_VER}/configure" \
-  --host=aarch64-linux-gnu \
+  --host=aarch64-linux-android \
   --disable-nls \
   --disable-uuidd \
   --disable-fsck \
@@ -56,21 +89,22 @@ LDFLAGS="-static" \
   --disable-blkid-debug \
   --disable-tdb \
   --disable-mmp \
-  --without-libintl-prefix
+  --disable-rpath \
+  --disable-backtrace
 
 NPROC="$(nproc 2>/dev/null || echo 2)"
 echo "Building libraries and tools (-j${NPROC})..."
 make -j"${NPROC}" libs
-make -j"${NPROC}" -C e2fsck e2fsck LDFLAGS="-static"
-make -j"${NPROC}" -C resize resize2fs LDFLAGS="-static"
-make -j"${NPROC}" -C misc tune2fs LDFLAGS="-static"
+make -j"${NPROC}" -C e2fsck e2fsck CC="${CC}" LD="${CC}" RDYNAMIC="" LDFLAGS="-static"
+make -j"${NPROC}" -C resize resize2fs CC="${CC}" LD="${CC}" RDYNAMIC="" LDFLAGS="-static"
+make -j"${NPROC}" -C misc tune2fs CC="${CC}" LD="${CC}" RDYNAMIC="" LDFLAGS="-static"
 
 for pair in "e2fsck/e2fsck:e2fsck" "resize/resize2fs:resize2fs" "misc/tune2fs:tune2fs"; do
   src="${pair%%:*}"
   name="${pair##*:}"
   out="${DEST_ABS}/${name}"
   cp "${src}" "${out}"
-  aarch64-linux-gnu-strip "${out}" || true
+  "${STRIP}" "${out}" || true
   chmod +x "${out}"
   info="$(file "${out}")"
   echo "  ${name}: ${info}"
@@ -82,6 +116,12 @@ for pair in "e2fsck/e2fsck:e2fsck" "resize/resize2fs:resize2fs" "misc/tune2fs:tu
     echo "ERROR: ${name} is not statically linked!" >&2
     exit 1
   fi
+  if command -v readelf >/dev/null 2>&1; then
+    if ! readelf -n "${out}" 2>/dev/null | grep -q "Android"; then
+      echo "ERROR: ${name} is missing Android ELF note (not built with bionic NDK)!" >&2
+      exit 1
+    fi
+  fi
 done
 
-echo "Done: installed static aarch64 e2fsck, resize2fs, and tune2fs into ${DEST_ABS}"
+echo "Done: installed static Android NDK aarch64 e2fsck, resize2fs, and tune2fs into ${DEST_ABS}"

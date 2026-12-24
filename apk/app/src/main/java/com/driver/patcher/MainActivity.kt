@@ -124,6 +124,15 @@ private val LightPalette = lightColorScheme(
 )
 
 private val EROFS_COMPRESSORS = listOf("lz4", "lz4hc", "lzma", "deflate", "zstd")
+private const val MAX_LOG_LINES = 800
+
+private fun appendLog(logLines: SnapshotStateList<String>, line: String) {
+    if (logLines.size >= MAX_LOG_LINES) {
+        val drop = logLines.size - MAX_LOG_LINES + 1
+        repeat(drop) { logLines.removeAt(0) }
+    }
+    logLines.add(line)
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -261,7 +270,6 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
     var outputFs by remember(profile) { mutableStateOf(OutputFsMode.AUTO) }
     var ext4SizeMode by remember(profile) { mutableStateOf(Ext4SizeMode.TIGHT) }
     var outputSparse by remember(profile) { mutableStateOf(false) }
-    var compressionMenuOpen by remember(profile) { mutableStateOf(false) }
 
     val effectiveFs: String? = when (outputFs) {
         OutputFsMode.EROFS -> "erofs"
@@ -326,7 +334,7 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
     }
 
     Column(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Card(
@@ -556,32 +564,22 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                             }
                         }
                         "erofs" -> {
-                            ExposedDropdownMenuBox(
-                                expanded = compressionMenuOpen,
-                                onExpandedChange = { compressionMenuOpen = !compressionMenuOpen },
-                            ) {
-                                OutlinedTextField(
-                                    value = compressionAlgo,
-                                    onValueChange = {},
-                                    readOnly = true,
-                                    label = { Text("EROFS compression") },
-                                    trailingIcon = {
-                                        ExposedDropdownMenuDefaults.TrailingIcon(expanded = compressionMenuOpen)
-                                    },
-                                    modifier = Modifier.menuAnchor().fillMaxWidth(),
-                                )
-                                DropdownMenu(
-                                    expanded = compressionMenuOpen,
-                                    onDismissRequest = { compressionMenuOpen = false },
-                                ) {
-                                    EROFS_COMPRESSORS.forEach { algo ->
-                                        DropdownMenuItem(
-                                            text = { Text(algo) },
-                                            onClick = {
-                                                compressionAlgo = algo
-                                                compressionMenuOpen = false
-                                            },
-                                        )
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("EROFS compression", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                                EROFS_COMPRESSORS.chunked(3).forEach { rowAlgos ->
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        rowAlgos.forEach { algo ->
+                                            FilterChip(
+                                                selected = compressionAlgo == algo,
+                                                enabled = !busy,
+                                                onClick = { compressionAlgo = algo },
+                                                label = { Text(algo, fontFamily = FontFamily.Monospace) },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                                ),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -596,6 +594,7 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                                     onValueChange = { compressionLevel = it },
                                     valueRange = 0f..9f,
                                     steps = 8,
+                                    enabled = !busy,
                                 )
                             }
                         }
@@ -666,7 +665,7 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                     val result = withContext(Dispatchers.IO) {
                         runCatching {
                             VendorPatcher(context).run(profile, inUri, outUri, pack) { line ->
-                                logLines.add(line)
+                                activity.runOnUiThread { appendLog(logLines, line) }
                             }
                         }
                     }
@@ -674,11 +673,11 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                     result.onSuccess { meta ->
                         val fmt = "${meta.inputFormat} -> ${meta.outputFormat}" +
                             if (meta.outputSparse) " (sparse)" else ""
-                        logLines.add("")
-                        logLines.add("DONE [$fmt] — wrote ${meta.outputSize} bytes (${meta.overlaidFiles} files, ${meta.propsReplaced} replaced, ${meta.propsAppended} appended, ${meta.selinuxRulesAdded} SELinux rules).")
+                        appendLog(logLines, "")
+                        appendLog(logLines, "DONE [$fmt] — wrote ${meta.outputSize} bytes (${meta.overlaidFiles} files, ${meta.propsReplaced} replaced, ${meta.propsAppended} appended, ${meta.selinuxRulesAdded} SELinux rules).")
                     }.onFailure { err ->
-                        logLines.add("")
-                        logLines.add("FAILED: ${err.message}")
+                        appendLog(logLines, "")
+                        appendLog(logLines, "FAILED: ${err.message}")
                     }
                 }
             },
@@ -697,7 +696,7 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
             if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
-        LogPanel(logLines = logLines, modifier = Modifier.fillMaxWidth().weight(1f))
+        LogPanel(logLines = logLines, modifier = Modifier.fillMaxWidth().height(220.dp))
     }
 }
 
@@ -883,17 +882,17 @@ private fun OcPanelTab() {
                                 slot2 = slot2.toIntOrNull() ?: 90,
                                 slot3 = slot3.toIntOrNull() ?: 120,
                                 slot4 = slot4.toIntOrNull() ?: 144,
-                            ) { line -> logLines.add(line) }
+                            ) { line -> activity.runOnUiThread { appendLog(logLines, line) } }
                         }
                     }
                     busy = false
                     result.onSuccess { res ->
-                        logLines.add("Selesai. Mode baru: ${res.orderedHz.joinToString(" / ")} Hz")
+                        appendLog(logLines, "Selesai. Mode baru: ${res.orderedHz.joinToString(" / ")} Hz")
                         res.info.forEachIndexed { i, v ->
-                            logLines.add("Slot ${i + 1}: ${v.hz} Hz | VFP ${v.vfp} | clock ${v.clock} kHz")
+                            appendLog(logLines, "Slot ${i + 1}: ${v.hz} Hz | VFP ${v.vfp} | clock ${v.clock} kHz")
                         }
                     }.onFailure { err ->
-                        logLines.add("FAILED: ${err.message}")
+                        appendLog(logLines, "FAILED: ${err.message}")
                     }
                 }
             },
@@ -912,7 +911,7 @@ private fun OcPanelTab() {
             if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
-        LogPanel(logLines = logLines, modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp))
+        LogPanel(logLines = logLines, modifier = Modifier.fillMaxWidth().height(200.dp))
     }
 }
 

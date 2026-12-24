@@ -50,7 +50,7 @@ jobs:
           SDKMANAGER=$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager | sort -V | tail -n1)
           test -n "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;26.1.10909125"
 
       - name: Fetch latest Mesa & R54 payloads
         run: |
@@ -65,14 +65,12 @@ jobs:
             bin/Android/aarch64/e2fsck
             bin/Android/aarch64/resize2fs
             bin/Android/aarch64/tune2fs
-          key: e2fsprogs-1.47.2-arm64-static-v1
+          key: e2fsprogs-1.47.2-arm64-ndk26b-v2
 
-      - name: Build static arm64 e2fsprogs (e2fsck, resize2fs, tune2fs)
+      - name: Build static Android NDK arm64 e2fsprogs (e2fsck, resize2fs, tune2fs)
         if: steps.e2fsprogs-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross make curl tar file
           chmod +x scripts/build-e2fsprogs-android.sh
           ./scripts/build-e2fsprogs-android.sh bin/Android/aarch64
 

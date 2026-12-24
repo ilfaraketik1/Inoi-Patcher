@@ -669,11 +669,22 @@ class VendorPatcher(private val context: Context) {
         }
         val before = image.length()
         log("  shrinking ext4 (e2fsck -fy -> tune2fs -m 0 -> resize2fs -M)")
-        runToolAllowCodes("libe2fsck.so", listOf("-fy", image.absolutePath), setOf(0, 1), log)
-        runTool("libtune2fs.so", listOf("-m", "0", image.absolutePath), log)
-        runTool("libresize2fs.so", listOf("-M", image.absolutePath), log)
-        val after = image.length()
-        log("  shrunk ext4: ${before / (1024L * 1024L)} MiB -> ${after / (1024L * 1024L)} MiB")
+        val shrinkResult = runCatching {
+            runToolAllowCodes("libe2fsck.so", listOf("-fy", image.absolutePath), setOf(0, 1), log)
+            runTool("libtune2fs.so", listOf("-m", "0", image.absolutePath), log)
+            runTool("libresize2fs.so", listOf("-M", image.absolutePath), log)
+        }
+        shrinkResult.onSuccess {
+            val after = image.length()
+            log("  shrunk ext4: ${before / (1024L * 1024L)} MiB -> ${after / (1024L * 1024L)} MiB")
+        }.onFailure { err ->
+            val msg = err.message ?: "unknown error"
+            if (msg.contains("status 159")) {
+                log("  WARNING: shrink tool diblokir Android seccomp (SIGSYS/159); memakai image ext4 hasil e2fsdroid tanpa resize2fs")
+            } else {
+                log("  WARNING: shrink ext4 dilewati ($msg); memakai image ext4 hasil e2fsdroid")
+            }
+        }
     }
 
     private fun runTool(libName: String, args: List<String>, log: (String) -> Unit) {
@@ -691,9 +702,18 @@ class VendorPatcher(private val context: Context) {
         val cmd = listOf(bin.absolutePath) + args
         log("$ $libName ${args.joinToString(" ")}")
         val process = ProcessBuilder(cmd).redirectErrorStream(true).start()
+        var processingCount = 0
         process.inputStream.bufferedReader().forEachLine { line ->
             val clean = line.replace(Regex("\u001B\\[[0-9;]*m"), "")
-            if (clean.isNotBlank()) log("  $clean")
+            if (clean.isBlank()) return@forEachLine
+            if (clean.startsWith("Processing ")) {
+                processingCount++
+                if (processingCount == 1 || processingCount % 200 == 0) {
+                    log("  $clean ($processingCount entries...)")
+                }
+            } else {
+                log("  $clean")
+            }
         }
         val exit = process.waitFor()
         if (exit !in allowedCodes) throw PatchException("$libName exited with status $exit")
