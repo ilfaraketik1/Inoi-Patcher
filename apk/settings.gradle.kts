@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "MaliVK13Patcher"
+rootProject.name = "A75Patcher"
 include(":app")

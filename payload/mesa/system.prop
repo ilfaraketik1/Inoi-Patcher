@@ -1,0 +1,10 @@
+# Activate Mesa Panfrost (EGL/GLES) and PanVK (Vulkan) as systemless HAL providers.
+# Stock Mali blobs in /vendor/lib64/{egl,hw}/mt6789/ are kept untouched for OpenCL and rollback.
+ro.hardware.egl=mesa
+ro.hardware.vulkan=panvk
+
+# Optional HWUI / RenderEngine overrides (leave commented for the first boot test):
+# Audit INOI A75: vulkan_renderengine=false (Ganesh GLES), ro.hwui.use_vulkan empty.
+# ro.hwui.use_vulkan=true
+# debug.hwui.renderer=skiagl
+# debug.renderengine.backend=skiaglthreaded

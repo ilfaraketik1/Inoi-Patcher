@@ -1,0 +1,5 @@
+{
+  "name": "Mali-G57 MC2 / Vulkan 1.3 vendor.img Patcher",
+  "description": "Patches a stock Android vendor.img (EROFS or ext4, sparse or raw) with the Mali r38p1 driver overlay and system.prop tweaks so Mali-G57 MC2 devices report Vulkan 1.3.",
+  "requestFramePermissions": []
+}

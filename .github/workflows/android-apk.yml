@@ -1,0 +1,92 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build A75 Patcher APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Fetch latest Mesa & R54 payloads
+        run: |
+          chmod +x scripts/fetch-payloads.sh
+          ./scripts/fetch-payloads.sh apk/app/src/main/assets/payload
+
+      - name: Decode signing keystore from GitHub Secrets
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_BASE64}" ] && [ -n "${KEYSTORE_PASSWORD}" ] && [ -n "${KEY_ALIAS}" ] && [ -n "${KEY_PASSWORD}" ]; then
+            KS_PATH="${RUNNER_TEMP}/release.keystore"
+            printf '%s' "${KEYSTORE_BASE64}" | base64 --decode > "${KS_PATH}"
+            echo "KEYSTORE_PATH=${KS_PATH}" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing keystore loaded from GitHub Secrets."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) are not all set; falling back to debug signing."
+          fi
+
+      - name: Build A75 Patcher APK (assembleRelease)
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x bin/Android/aarch64/*
+          cd apk
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Prepare A75-Patcher.apk & checksums
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          src=$(find apk/app/build/outputs/apk/release/ -maxdepth 1 -name 'app-release*.apk' | head -n1)
+          test -n "$src"
+          cp "$src" out/A75-Patcher.apk
+          (cd out && sha256sum A75-Patcher.apk > SHA256SUMS.txt)
+          ls -lh out/
+          cat out/SHA256SUMS.txt
+
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          test -n "$APKSIGNER"
+          "$APKSIGNER" verify --verbose --print-certs out/A75-Patcher.apk
+
+      - name: Upload A75-Patcher APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: A75-Patcher-android
+          path: |
+            out/A75-Patcher.apk
+            out/SHA256SUMS.txt
+          if-no-files-found: error
