@@ -8,6 +8,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
+import kotlin.math.ceil
 
 enum class PayloadProfile(
     val id: String,
@@ -94,25 +95,39 @@ class VendorPatcher(private val context: Context) {
                         "Convert to raw on PC first (simg2img vendor.img vendor.raw.img).",
                 )
             }
-            if (info.fs != "erofs") {
+            if (info.fs != "erofs" && info.fs != "ext4") {
                 throw PatchException(
-                    "Detected fs=${info.fs}. On-device Android builds currently unpack EROFS only " +
-                        "(use the A75 Patcher web/Linux tool for ext4 or sparse images).",
+                    "Detected fs=${info.fs}. Supported formats on Android are raw EROFS and raw ext4.",
                 )
             }
 
             val unpackDir = File(workdir, "vendor_unpacked").apply { mkdirs() }
-            log("[2/6] unpacking EROFS image")
-            runTool(
-                "libextract_erofs.so",
-                listOf("-i", stagedInput.absolutePath, "-x", "-f", "-s", "-o", unpackDir.absolutePath),
-                log,
-            )
+            val vendorRoot: File
+            val fsConfig: File?
+            val fileContexts: File?
+            var ext4Label = "vendor"
+            var ext4Uuid: String? = null
 
-            val layout = normalizeVendorLayout(unpackDir, "vendor", log)
-            val vendorRoot = layout.vendorRoot
-            val fsConfig = layout.fsConfig
-            val fileContexts = layout.fileContexts
+            if (info.fs == "erofs") {
+                log("[2/6] unpacking EROFS image")
+                runTool(
+                    "libextract_erofs.so",
+                    listOf("-i", stagedInput.absolutePath, "-x", "-f", "-s", "-o", unpackDir.absolutePath),
+                    log,
+                )
+                val layout = normalizeVendorLayout(unpackDir, "vendor", log)
+                vendorRoot = layout.vendorRoot
+                fsConfig = layout.fsConfig
+                fileContexts = layout.fileContexts
+            } else {
+                log("[2/6] unpacking ext4 image (pure Kotlin extractor)")
+                val extracted = Ext4Extractor.extract(stagedInput, unpackDir, "vendor", log)
+                vendorRoot = extracted.vendorRoot
+                fsConfig = extracted.fsConfig
+                fileContexts = extracted.fileContexts
+                ext4Label = extracted.volumeLabel
+                ext4Uuid = extracted.uuid
+            }
 
             log("[3/6] overlaying ${profile.title} payload")
             val filesList = File(profileDir, "files.txt")
@@ -141,11 +156,14 @@ class VendorPatcher(private val context: Context) {
             }
 
             var selinuxAdded = 0
+            if (fileContexts != null && overlaid.isNotEmpty() && info.fs == "ext4") {
+                selinuxAdded += ensureHalFileContexts(fileContexts, overlaid, log)
+            }
             val ctxAddName = profile.fileContextsAddName
             if (ctxAddName != null && fileContexts != null) {
                 val addFile = File(profileDir, ctxAddName)
                 if (addFile.exists()) {
-                    selinuxAdded = mergeFileContexts(fileContexts, addFile, log)
+                    selinuxAdded += mergeFileContexts(fileContexts, addFile, log)
                 }
             }
 
@@ -167,22 +185,63 @@ class VendorPatcher(private val context: Context) {
             }
 
             val outRaw = File(workdir, "vendor.patched.img")
-            log("[5/6] repacking EROFS image (${pack.erofsCompressArg()})")
-            val args = mutableListOf(
-                "-z${pack.erofsCompressArg()}",
-                "--mount-point=/vendor",
-                "-U${UUID.randomUUID()}",
-            )
-            pack.timestamp?.let { args.add("-T$it") }
-            if (fsConfig != null && fsConfig.exists()) {
-                args.add("--fs-config-file=${fsConfig.absolutePath}")
+            if (info.fs == "erofs") {
+                log("[5/6] repacking EROFS image (${pack.erofsCompressArg()})")
+                val args = mutableListOf(
+                    "-z${pack.erofsCompressArg()}",
+                    "--mount-point=/vendor",
+                    "-U${UUID.randomUUID()}",
+                )
+                pack.timestamp?.let { args.add("-T$it") }
+                if (fsConfig != null && fsConfig.exists()) {
+                    args.add("--fs-config-file=${fsConfig.absolutePath}")
+                }
+                if (fileContexts != null && fileContexts.exists()) {
+                    args.add("--file-contexts=${fileContexts.absolutePath}")
+                }
+                args.add(outRaw.absolutePath)
+                args.add(vendorRoot.absolutePath)
+                runTool("libmkfs_erofs.so", args, log)
+            } else {
+                val blockSize = 4096L
+                val srcSize = vendorRoot.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                val origSize = stagedInput.length()
+                val targetBytes = maxOf(ceil(srcSize * 1.15).toLong(), 32L * 1024L * 1024L)
+                val blocks = (targetBytes + blockSize - 1L) / blockSize
+                val finalBytes = blocks * blockSize
+                val fsUuid = ext4Uuid?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+                log("[5/6] repacking ext4 image (label=$ext4Label, blocks=$blocks, ${finalBytes / (1024L * 1024L)} MiB)")
+                if (finalBytes > origSize) {
+                    log(
+                        "  WARNING: repacked ext4 (${finalBytes / (1024L * 1024L)} MiB) is larger than " +
+                            "input (${origSize / (1024L * 1024L)} MiB)",
+                    )
+                }
+                val mkfsArgs = listOf(
+                    "-t", "ext4",
+                    "-L", ext4Label,
+                    "-b", blockSize.toString(),
+                    "-I", "256",
+                    "-M", "/vendor",
+                    "-O", "^has_journal",
+                    "-d", vendorRoot.absolutePath,
+                    "-U", fsUuid,
+                    outRaw.absolutePath,
+                    blocks.toString(),
+                )
+                runTool("libmke2fs.so", mkfsArgs, log)
+
+                val e2Args = mutableListOf("-e")
+                if (fileContexts != null && fileContexts.exists()) {
+                    e2Args.addAll(listOf("-S", fileContexts.absolutePath))
+                }
+                if (fsConfig != null && fsConfig.exists()) {
+                    val e2FsConfig = prepareE2fsConfig(workdir, fsConfig)
+                    e2Args.addAll(listOf("-C", e2FsConfig.absolutePath))
+                }
+                e2Args.addAll(listOf("-a", "/vendor", outRaw.absolutePath))
+                runTool("libe2fsdroid.so", e2Args, log)
             }
-            if (fileContexts != null && fileContexts.exists()) {
-                args.add("--file-contexts=${fileContexts.absolutePath}")
-            }
-            args.add(outRaw.absolutePath)
-            args.add(vendorRoot.absolutePath)
-            runTool("libmkfs_erofs.so", args, log)
 
             log("[6/6] writing patched image to output URI")
             copyFileToUri(outRaw, output)
@@ -364,6 +423,57 @@ class VendorPatcher(private val context: Context) {
             log("  added ${added.size} SELinux file_contexts rule(s)")
         }
         return added.size
+    }
+
+    private fun ensureHalFileContexts(
+        fileContexts: File,
+        overlaid: List<String>,
+        log: (String) -> Unit,
+    ): Int {
+        val existing = if (fileContexts.exists()) fileContexts.readLines().toMutableList() else mutableListOf()
+        val existingPaths = existing.mapNotNull {
+            val s = it.trim()
+            if (s.isEmpty() || s.startsWith('#')) null else s.substringBefore(' ')
+        }.toSet()
+        val additions = mutableListOf<String>()
+        val seen = mutableSetOf<String>()
+        for (rel in overlaid) {
+            if (!rel.endsWith(".so")) continue
+            if (!rel.startsWith("lib/") && !rel.startsWith("lib64/")) continue
+            val escaped = "/vendor/" + buildString(rel.length + 8) {
+                for (ch in rel) {
+                    if (ch in "\\.^$|?*+()[]{}") append('\\')
+                    append(ch)
+                }
+            }
+            if (escaped !in existingPaths && seen.add(escaped)) {
+                additions.add("$escaped u:object_r:same_process_hal_file:s0")
+            }
+        }
+        if (additions.isNotEmpty()) {
+            existing.addAll(additions)
+            fileContexts.writeText(existing.joinToString("\n") + "\n")
+            log("  added ${additions.size} same_process_hal_file rule(s) for overlaid libs")
+        }
+        return additions.size
+    }
+
+    private fun prepareE2fsConfig(workdir: File, fsConfig: File): File {
+        val lines = fsConfig.readLines()
+        val hasRoot = lines.any {
+            val s = it.trim()
+            s == "/" || s.startsWith("/ ")
+        }
+        if (hasRoot) return fsConfig
+        val out = File(workdir, "e2fsdroid_fs_config")
+        val content = buildString {
+            append("/ 0 2000 0755\n")
+            for (line in lines) {
+                if (line.isNotBlank()) append(line).append('\n')
+            }
+        }
+        out.writeText(content)
+        return out
     }
 
     private fun parseProp(text: String): List<Pair<String, String>> =

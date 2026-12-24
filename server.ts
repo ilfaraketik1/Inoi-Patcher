@@ -710,8 +710,21 @@ app.post("/api/patch", upload.single("image"), async (req: Request, res: Respons
       );
       const e2Args = ["-e"];
       if (fileContexts && fs.existsSync(fileContexts)) e2Args.push("-S", fileContexts);
-      if (fsConfig && fs.existsSync(fsConfig)) e2Args.push("-C", fsConfig);
-      e2Args.push(outRaw);
+      if (fsConfig && fs.existsSync(fsConfig)) {
+        const rawCfg = fs.readFileSync(fsConfig, "utf-8");
+        const hasRoot = rawCfg.split(/\r?\n/).some((l) => {
+          const t = l.trim();
+          return t === "/" || t.startsWith("/ ");
+        });
+        if (hasRoot) {
+          e2Args.push("-C", fsConfig);
+        } else {
+          const e2Cfg = path.join(workdir, "e2fsdroid_fs_config");
+          fs.writeFileSync(e2Cfg, "/ 0 2000 0755\n" + rawCfg, "utf-8");
+          e2Args.push("-C", e2Cfg);
+        }
+      }
+      e2Args.push("-a", "/vendor", outRaw);
       await runCommand(resolveBin("e2fsdroid"), e2Args, log);
     }
 
