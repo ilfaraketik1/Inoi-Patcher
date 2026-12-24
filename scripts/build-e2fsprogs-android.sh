@@ -7,7 +7,7 @@ set -euo pipefail
 # Android app seccomp-bpf kills glibc binaries with SIGSYS (exit status 159).
 
 E2FSPROGS_VER="1.47.2"
-API_LEVEL="24"
+API_LEVEL="26"
 DEST_DIR="${1:-bin/Android/aarch64}"
 mkdir -p "${DEST_DIR}"
 DEST_ABS="$(cd "${DEST_DIR}" && pwd)"
@@ -70,7 +70,20 @@ RANLIB="${RANLIB}" \
 STRIP="${STRIP}" \
 CFLAGS="-O2" \
 LDFLAGS="-static" \
+ac_cv_func_getrandom=no \
+ac_cv_func_getentropy=no \
 ac_cv_func_getmntinfo=no \
+ac_cv_func_getdtablesize=no \
+ac_cv_func_backtrace=no \
+ac_cv_func_chflags=no \
+ac_cv_func_qsort_r=no \
+ac_cv_func_mallinfo2=no \
+ac_cv_func_secure_getenv=no \
+ac_cv_func___secure_getenv=no \
+ac_cv_func_valloc=no \
+ac_cv_func_add_key=no \
+ac_cv_func_keyctl=no \
+ac_cv_func_llseek=no \
 "${WORK}/e2fsprogs-${E2FSPROGS_VER}/configure" \
   --host=aarch64-linux-android \
   --disable-nls \
