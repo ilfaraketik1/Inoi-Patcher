@@ -46,7 +46,9 @@ export interface PatchResult {
   profile: ProfileId;
   outputName: string;
   inputFormat: "erofs" | "ext4";
+  outputFormat: "erofs" | "ext4";
   inputWasSparse: boolean;
+  outputSparse: boolean;
   inputSize: number;
   outputSize: number;
   overlaidCount: number;

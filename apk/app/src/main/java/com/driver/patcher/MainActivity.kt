@@ -84,7 +84,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import com.driver.patcher.core.Ext4SizeMode
 import com.driver.patcher.core.Ft8725OcPatcher
+import com.driver.patcher.core.OutputFsMode
 import com.driver.patcher.core.PayloadProfile
 import com.driver.patcher.core.VendorPackOptions
 import com.driver.patcher.core.VendorPatcher
@@ -253,6 +255,9 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
     var compressionLevel by remember(profile) { mutableStateOf(9f) }
     var utcInput by remember(profile) { mutableStateOf("") }
     var hwuiUseVulkan by remember(profile) { mutableStateOf<Boolean?>(null) }
+    var outputFs by remember(profile) { mutableStateOf(OutputFsMode.AUTO) }
+    var ext4SizeMode by remember(profile) { mutableStateOf(Ext4SizeMode.TIGHT) }
+    var outputSparse by remember(profile) { mutableStateOf(false) }
     var compressionMenuOpen by remember(profile) { mutableStateOf(false) }
 
     val defaultOutName = "vendor_a75_${profile.id}.img"
@@ -409,6 +414,94 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Output filesystem", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutputFsMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = outputFs == mode,
+                                    enabled = !busy,
+                                    onClick = { outputFs = mode },
+                                    label = {
+                                        Text(
+                                            when (mode) {
+                                                OutputFsMode.AUTO -> "Auto"
+                                                OutputFsMode.EROFS -> "EROFS"
+                                                OutputFsMode.EXT4 -> "ext4"
+                                            },
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                    ),
+                                )
+                            }
+                        }
+                        if (outputFs == OutputFsMode.EROFS) {
+                            Text(
+                                text = "Mengonversi ext4 ke EROFS terkompresi. Pastikan kernel & fstab mendukung EROFS di /vendor.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    if (outputFs != OutputFsMode.EROFS) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("ext4 ukuran / headroom", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                text = "ext4 tidak mendukung kompresi filesystem. Mode Hemat memakai +2% dan -m 0 agar ukuran tidak membengkak.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Ext4SizeMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = ext4SizeMode == mode,
+                                        enabled = !busy,
+                                        onClick = { ext4SizeMode = mode },
+                                        label = {
+                                            Text(
+                                                when (mode) {
+                                                    Ext4SizeMode.TIGHT -> "Hemat"
+                                                    Ext4SizeMode.NORMAL -> "Normal"
+                                                    Ext4SizeMode.ROOMY -> "Lega"
+                                                },
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Sparse output (img2simg)",
+                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.weight(1f),
+                        )
+                        FilterChip(
+                            selected = outputSparse,
+                            enabled = !busy,
+                            onClick = { outputSparse = !outputSparse },
+                            label = { Text(if (outputSparse) "Aktif" else "Mati") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                            ),
+                        )
+                    }
+
                     ExposedDropdownMenuBox(
                         expanded = compressionMenuOpen,
                         onExpandedChange = { compressionMenuOpen = !compressionMenuOpen },
@@ -478,6 +571,9 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                     erofsLevel = compressionLevel.toInt().let { if (it == 0) null else it },
                     timestamp = utcInput.trim().toLongOrNull(),
                     hwuiUseVulkan = if (profile == PayloadProfile.MESA) hwuiUseVulkan else null,
+                    outputFs = outputFs,
+                    ext4SizeMode = ext4SizeMode,
+                    outputSparse = outputSparse,
                 )
                 busy = true
                 logLines.clear()
@@ -491,8 +587,10 @@ private fun DriverPatcherTab(profile: PayloadProfile) {
                     }
                     busy = false
                     result.onSuccess { meta ->
+                        val fmt = "${meta.inputFormat} -> ${meta.outputFormat}" +
+                            if (meta.outputSparse) " (sparse)" else ""
                         logLines.add("")
-                        logLines.add("DONE — wrote ${meta.outputSize} bytes (${meta.overlaidFiles} files, ${meta.propsReplaced} replaced, ${meta.propsAppended} appended, ${meta.selinuxRulesAdded} SELinux rules).")
+                        logLines.add("DONE [$fmt] — wrote ${meta.outputSize} bytes (${meta.overlaidFiles} files, ${meta.propsReplaced} replaced, ${meta.propsAppended} appended, ${meta.selinuxRulesAdded} SELinux rules).")
                     }.onFailure { err ->
                         logLines.add("")
                         logLines.add("FAILED: ${err.message}")

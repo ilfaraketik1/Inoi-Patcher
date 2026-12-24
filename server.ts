@@ -265,16 +265,6 @@ function listFilesRecursive(root: string, prefix = ""): string[] {
   return results.sort();
 }
 
-function dirTotalSize(dir: string): number {
-  let total = 0;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) total += dirTotalSize(full);
-    else if (entry.isFile()) total += fs.statSync(full).size;
-  }
-  return total;
-}
-
 function profileCacheDir(id: ProfileId): string {
   return path.join(CACHE_ROOT, id);
 }
@@ -687,50 +677,102 @@ app.post("/api/patch", upload.single("image"), async (req: Request, res: Respons
     log(`  merged ${props.length} prop key(s); replaced ${merged.replaced}, appended ${merged.appended}`);
 
     send({ type: "progress", step: 5, total: 6 });
+    const outFsReq = typeof req.body?.outputFs === "string" ? req.body.outputFs.trim().toLowerCase() : "auto";
+    const targetFs: "erofs" | "ext4" = outFsReq === "erofs" || outFsReq === "ext4" ? outFsReq : info.fs;
+    const ext4SizeReq = typeof req.body?.ext4SizeMode === "string" ? req.body.ext4SizeMode.trim().toLowerCase() : "tight";
+    const ext4SizeMode: "tight" | "normal" | "roomy" =
+      ext4SizeReq === "normal" || ext4SizeReq === "roomy" ? ext4SizeReq : "tight";
+    const sparseReq = typeof req.body?.outputSparse === "string" ? req.body.outputSparse.trim().toLowerCase() : "";
+    const outputSparse = sparseReq === "true" ? true : sparseReq === "false" ? false : info.isSparse;
+
+    const ensureCannedFsConfig = (cfgPath: string): string => {
+      const rawCfg = fs.readFileSync(cfgPath, "utf-8");
+      const hasRoot = rawCfg.split(/\r?\n/).some((l) => {
+        const t = l.trim();
+        return t === "/" || t.startsWith("/ ");
+      });
+      if (hasRoot) return cfgPath;
+      const outCfg = path.join(workdir, "canned_fs_config");
+      fs.writeFileSync(outCfg, "/ 0 2000 0755\n" + rawCfg, "utf-8");
+      return outCfg;
+    };
+
     const outRaw = path.join(workdir, "vendor.patched.raw.img");
-    log(`[5/6] repacking ${info.fs} image`);
+    log(`[5/6] repacking ${targetFs} image`);
     const fsUuid = crypto.randomUUID();
-    if (info.fs === "erofs") {
+    if (targetFs === "erofs") {
+      if (info.fs === "ext4") {
+        log("  NOTE: converting ext4 -> EROFS (ensure kernel/fstab supports EROFS on /vendor)");
+      }
       const compressArg = level === null ? compression : `${compression},${level}`;
       const args = [`-z${compressArg}`, "--mount-point=/vendor", `-U${fsUuid}`];
       if (timestamp !== null) args.push(`-T${timestamp}`);
-      if (fsConfig && fs.existsSync(fsConfig)) args.push(`--fs-config-file=${fsConfig}`);
+      if (fsConfig && fs.existsSync(fsConfig)) args.push(`--fs-config-file=${ensureCannedFsConfig(fsConfig)}`);
       if (fileContexts && fs.existsSync(fileContexts)) args.push(`--file-contexts=${fileContexts}`);
       args.push(outRaw, vendorRoot);
       await runCommand(resolveBin("mkfs.erofs"), args, log);
     } else {
       const blockSize = 4096;
-      const srcSize = dirTotalSize(vendorRoot);
-      const target = Math.max(Math.floor(srcSize * 1.1), 32 * 1024 * 1024);
-      const blocks = Math.ceil(target / blockSize);
-      await runCommand(
-        resolveBin("mke2fs"),
-        ["-t", "ext4", "-L", "vendor", "-b", String(blockSize), "-I", "256", "-M", "/vendor", "-O", "^has_journal", "-d", vendorRoot, "-U", fsUuid, outRaw, String(blocks)],
-        log,
-      );
-      const e2Args = ["-e"];
-      if (fileContexts && fs.existsSync(fileContexts)) e2Args.push("-S", fileContexts);
-      if (fsConfig && fs.existsSync(fsConfig)) {
-        const rawCfg = fs.readFileSync(fsConfig, "utf-8");
-        const hasRoot = rawCfg.split(/\r?\n/).some((l) => {
-          const t = l.trim();
-          return t === "/" || t.startsWith("/ ");
-        });
-        if (hasRoot) {
-          e2Args.push("-C", fsConfig);
-        } else {
-          const e2Cfg = path.join(workdir, "e2fsdroid_fs_config");
-          fs.writeFileSync(e2Cfg, "/ 0 2000 0755\n" + rawCfg, "utf-8");
-          e2Args.push("-C", e2Cfg);
+      let allocatedBytes = 0;
+      let entryCount = 0;
+      const walk = (dir: string) => {
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+          entryCount++;
+          const full = path.join(dir, ent.name);
+          if (ent.isDirectory()) {
+            allocatedBytes += blockSize;
+            walk(full);
+          } else if (ent.isFile()) {
+            const len = fs.statSync(full).size;
+            allocatedBytes += Math.ceil(len / blockSize) * blockSize;
+          }
+        }
+      };
+      walk(vendorRoot);
+      const tightInodes = Math.max(entryCount + 128, 256);
+      const inodeTableBytes = tightInodes * 256;
+      let extraHeadroom =
+        ext4SizeMode === "tight"
+          ? Math.max(Math.ceil(allocatedBytes * 0.02), 4 * 1024 * 1024) + inodeTableBytes
+          : ext4SizeMode === "normal"
+            ? Math.max(Math.ceil(allocatedBytes * 0.05), 8 * 1024 * 1024)
+            : Math.max(Math.ceil(allocatedBytes * 0.15), 16 * 1024 * 1024);
+
+      const cannedCfg = fsConfig && fs.existsSync(fsConfig) ? ensureCannedFsConfig(fsConfig) : null;
+      let packedOk = false;
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt <= 1; attempt++) {
+        const target = Math.max(allocatedBytes + extraHeadroom, 16 * 1024 * 1024);
+        const blocks = Math.ceil(target / blockSize);
+        if (fs.existsSync(outRaw)) fs.rmSync(outRaw, { force: true });
+        log(`  ext4 mode=${ext4SizeMode} blocks=${blocks} (${Math.round((blocks * blockSize) / (1024 * 1024))} MiB${attempt > 0 ? ", retry" : ""})`);
+        const mkArgs = ["-t", "ext4", "-L", "vendor", "-b", String(blockSize), "-I", "256"];
+        if (ext4SizeMode !== "roomy") mkArgs.push("-m", "0");
+        if (ext4SizeMode === "tight" && attempt === 0) mkArgs.push("-N", String(tightInodes));
+        mkArgs.push("-M", "/vendor", "-O", "^has_journal", "-d", vendorRoot, "-U", fsUuid, outRaw, String(blocks));
+        try {
+          await runCommand(resolveBin("mke2fs"), mkArgs, log);
+          const e2Args = ["-e"];
+          if (fileContexts && fs.existsSync(fileContexts)) e2Args.push("-S", fileContexts);
+          if (cannedCfg) e2Args.push("-C", cannedCfg);
+          e2Args.push("-a", "/vendor", outRaw);
+          await runCommand(resolveBin("e2fsdroid"), e2Args, log);
+          packedOk = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) {
+            extraHeadroom = extraHeadroom * 2 + 16 * 1024 * 1024;
+            log(`  WARNING: ext4 pack failed, retrying with extra headroom`);
+          }
         }
       }
-      e2Args.push("-a", "/vendor", outRaw);
-      await runCommand(resolveBin("e2fsdroid"), e2Args, log);
+      if (!packedOk) throw lastErr instanceof Error ? lastErr : new Error("ext4 repack failed");
     }
 
     send({ type: "progress", step: 6, total: 6 });
     log(`[6/6] finalizing output image: ${outputName}`);
-    if (info.isSparse) {
+    if (outputSparse) {
       await runCommand(resolveBin("img2simg"), [outRaw, outputPath], log);
     } else {
       fs.copyFileSync(outRaw, outputPath);
@@ -754,7 +796,9 @@ app.post("/api/patch", upload.single("image"), async (req: Request, res: Respons
       profile: profile.id,
       outputName,
       inputFormat: info.fs,
+      outputFormat: targetFs,
       inputWasSparse: info.isSparse,
+      outputSparse,
       inputSize: info.size,
       outputSize: outSize,
       overlaidCount: relFiles.length,

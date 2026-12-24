@@ -33,11 +33,26 @@ enum class PayloadProfile(
     ),
 }
 
+enum class OutputFsMode(val id: String, val label: String) {
+    AUTO("auto", "Auto (ikut input)"),
+    EROFS("erofs", "EROFS (kompresi)"),
+    EXT4("ext4", "ext4 (tanpa kompresi)"),
+}
+
+enum class Ext4SizeMode(val id: String, val label: String) {
+    TIGHT("tight", "Hemat (+2%, -m 0)"),
+    NORMAL("normal", "Normal (+5%, -m 0)"),
+    ROOMY("roomy", "Lega (+15%)"),
+}
+
 data class VendorPackOptions(
     val erofsCompression: String = "lz4hc",
     val erofsLevel: Int? = 9,
     val timestamp: Long? = null,
     val hwuiUseVulkan: Boolean? = null,
+    val outputFs: OutputFsMode = OutputFsMode.AUTO,
+    val ext4SizeMode: Ext4SizeMode = Ext4SizeMode.TIGHT,
+    val outputSparse: Boolean = false,
 ) {
     fun erofsCompressArg(): String =
         if (erofsLevel == null) erofsCompression else "$erofsCompression,$erofsLevel"
@@ -46,6 +61,8 @@ data class VendorPackOptions(
 data class VendorPatchResult(
     val profile: PayloadProfile,
     val inputFormat: String,
+    val outputFormat: String,
+    val outputSparse: Boolean,
     val inputSize: Long,
     val outputSize: Long,
     val overlaidFiles: Int,
@@ -184,8 +201,16 @@ class VendorPatcher(private val context: Context) {
                 0 to 0
             }
 
-            val outRaw = File(workdir, "vendor.patched.img")
-            if (info.fs == "erofs") {
+            val targetFs = when (pack.outputFs) {
+                OutputFsMode.AUTO -> info.fs
+                OutputFsMode.EROFS -> "erofs"
+                OutputFsMode.EXT4 -> "ext4"
+            }
+            val outRaw = File(workdir, "vendor.patched.raw.img")
+            if (targetFs == "erofs") {
+                if (info.fs == "ext4") {
+                    log("  NOTE: converting ext4 -> EROFS (ensure kernel/fstab supports EROFS on /vendor)")
+                }
                 log("[5/6] repacking EROFS image (${pack.erofsCompressArg()})")
                 val args = mutableListOf(
                     "-z${pack.erofsCompressArg()}",
@@ -194,7 +219,8 @@ class VendorPatcher(private val context: Context) {
                 )
                 pack.timestamp?.let { args.add("-T$it") }
                 if (fsConfig != null && fsConfig.exists()) {
-                    args.add("--fs-config-file=${fsConfig.absolutePath}")
+                    val preparedCfg = prepareCannedFsConfig(workdir, fsConfig)
+                    args.add("--fs-config-file=${preparedCfg.absolutePath}")
                 }
                 if (fileContexts != null && fileContexts.exists()) {
                     args.add("--file-contexts=${fileContexts.absolutePath}")
@@ -204,53 +230,116 @@ class VendorPatcher(private val context: Context) {
                 runTool("libmkfs_erofs.so", args, log)
             } else {
                 val blockSize = 4096L
-                val srcSize = vendorRoot.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                var allocatedBytes = 0L
+                var entryCount = 0
+                vendorRoot.walkTopDown().forEach { f ->
+                    entryCount++
+                    if (f.isFile) {
+                        val len = f.length()
+                        allocatedBytes += ((len + blockSize - 1L) / blockSize) * blockSize
+                    } else if (f.isDirectory) {
+                        allocatedBytes += blockSize
+                    }
+                }
                 val origSize = stagedInput.length()
-                val targetBytes = maxOf(ceil(srcSize * 1.15).toLong(), 32L * 1024L * 1024L)
-                val blocks = (targetBytes + blockSize - 1L) / blockSize
-                val finalBytes = blocks * blockSize
+                val tightInodes = maxOf(entryCount + 128, 256)
+                val inodeTableBytes = tightInodes.toLong() * 256L
+                var extraHeadroom = when (pack.ext4SizeMode) {
+                    Ext4SizeMode.TIGHT -> maxOf(ceil(allocatedBytes * 0.02).toLong(), 4L * 1024L * 1024L) + inodeTableBytes
+                    Ext4SizeMode.NORMAL -> maxOf(ceil(allocatedBytes * 0.05).toLong(), 8L * 1024L * 1024L)
+                    Ext4SizeMode.ROOMY -> maxOf(ceil(allocatedBytes * 0.15).toLong(), 16L * 1024L * 1024L)
+                }
                 val fsUuid = ext4Uuid?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
-                log("[5/6] repacking ext4 image (label=$ext4Label, blocks=$blocks, ${finalBytes / (1024L * 1024L)} MiB)")
-                if (finalBytes > origSize) {
-                    log(
-                        "  WARNING: repacked ext4 (${finalBytes / (1024L * 1024L)} MiB) is larger than " +
-                            "input (${origSize / (1024L * 1024L)} MiB)",
-                    )
+                val e2FsConfig = if (fsConfig != null && fsConfig.exists()) {
+                    prepareCannedFsConfig(workdir, fsConfig)
+                } else {
+                    null
                 }
-                val mkfsArgs = listOf(
-                    "-t", "ext4",
-                    "-L", ext4Label,
-                    "-b", blockSize.toString(),
-                    "-I", "256",
-                    "-M", "/vendor",
-                    "-O", "^has_journal",
-                    "-d", vendorRoot.absolutePath,
-                    "-U", fsUuid,
-                    outRaw.absolutePath,
-                    blocks.toString(),
-                )
-                runTool("libmke2fs.so", mkfsArgs, log)
 
-                val e2Args = mutableListOf("-e")
-                if (fileContexts != null && fileContexts.exists()) {
-                    e2Args.addAll(listOf("-S", fileContexts.absolutePath))
+                var packedOk = false
+                var lastErr: Exception? = null
+                for (attempt in 0..1) {
+                    val targetBytes = maxOf(allocatedBytes + extraHeadroom, 16L * 1024L * 1024L)
+                    val blocks = (targetBytes + blockSize - 1L) / blockSize
+                    val finalBytes = blocks * blockSize
+                    log(
+                        "[5/6] repacking ext4 image (mode=${pack.ext4SizeMode.id}, label=$ext4Label, " +
+                            "blocks=$blocks, ${finalBytes / (1024L * 1024L)} MiB" +
+                            (if (attempt > 0) ", retry" else "") + ")",
+                    )
+                    if (finalBytes > origSize) {
+                        log(
+                            "  WARNING: repacked ext4 (${finalBytes / (1024L * 1024L)} MiB) is larger than " +
+                                "input (${origSize / (1024L * 1024L)} MiB)",
+                        )
+                    }
+                    if (outRaw.exists()) outRaw.delete()
+                    val mkfsArgs = mutableListOf(
+                        "-t", "ext4",
+                        "-L", ext4Label,
+                        "-b", blockSize.toString(),
+                        "-I", "256",
+                    )
+                    if (pack.ext4SizeMode != Ext4SizeMode.ROOMY) {
+                        mkfsArgs.addAll(listOf("-m", "0"))
+                    }
+                    if (pack.ext4SizeMode == Ext4SizeMode.TIGHT && attempt == 0) {
+                        mkfsArgs.addAll(listOf("-N", tightInodes.toString()))
+                    }
+                    mkfsArgs.addAll(
+                        listOf(
+                            "-M", "/vendor",
+                            "-O", "^has_journal",
+                            "-d", vendorRoot.absolutePath,
+                            "-U", fsUuid,
+                            outRaw.absolutePath,
+                            blocks.toString(),
+                        ),
+                    )
+                    try {
+                        runTool("libmke2fs.so", mkfsArgs, log)
+                        val e2Args = mutableListOf("-e")
+                        if (fileContexts != null && fileContexts.exists()) {
+                            e2Args.addAll(listOf("-S", fileContexts.absolutePath))
+                        }
+                        if (e2FsConfig != null) {
+                            e2Args.addAll(listOf("-C", e2FsConfig.absolutePath))
+                        }
+                        e2Args.addAll(listOf("-a", "/vendor", outRaw.absolutePath))
+                        runTool("libe2fsdroid.so", e2Args, log)
+                        packedOk = true
+                        break
+                    } catch (err: Exception) {
+                        lastErr = err
+                        if (attempt == 0) {
+                            extraHeadroom = extraHeadroom * 2L + 16L * 1024L * 1024L
+                            log("  WARNING: ext4 pack failed (${err.message}); retrying with extra headroom")
+                        }
+                    }
                 }
-                if (fsConfig != null && fsConfig.exists()) {
-                    val e2FsConfig = prepareE2fsConfig(workdir, fsConfig)
-                    e2Args.addAll(listOf("-C", e2FsConfig.absolutePath))
-                }
-                e2Args.addAll(listOf("-a", "/vendor", outRaw.absolutePath))
-                runTool("libe2fsdroid.so", e2Args, log)
+                if (!packedOk) throw lastErr ?: PatchException("ext4 repack failed")
+            }
+
+            val outFinal = if (pack.outputSparse) {
+                val sparseFile = File(workdir, "vendor.patched.sparse.img")
+                log("[6/6] converting to Android sparse image (libimg2simg.so)")
+                runTool("libimg2simg.so", listOf(outRaw.absolutePath, sparseFile.absolutePath), log)
+                log("  raw=${outRaw.length()} B -> sparse=${sparseFile.length()} B")
+                sparseFile
+            } else {
+                outRaw
             }
 
             log("[6/6] writing patched image to output URI")
-            copyFileToUri(outRaw, output)
+            copyFileToUri(outFinal, output)
 
             return VendorPatchResult(
                 profile = profile,
                 inputFormat = info.fs,
+                outputFormat = targetFs,
+                outputSparse = pack.outputSparse,
                 inputSize = stagedInput.length(),
-                outputSize = outRaw.length(),
+                outputSize = outFinal.length(),
                 overlaidFiles = overlaid.size,
                 propsReplaced = mergeStats.first,
                 propsAppended = mergeStats.second,
@@ -458,14 +547,14 @@ class VendorPatcher(private val context: Context) {
         return additions.size
     }
 
-    private fun prepareE2fsConfig(workdir: File, fsConfig: File): File {
+    private fun prepareCannedFsConfig(workdir: File, fsConfig: File): File {
         val lines = fsConfig.readLines()
         val hasRoot = lines.any {
             val s = it.trim()
             s == "/" || s.startsWith("/ ")
         }
         if (hasRoot) return fsConfig
-        val out = File(workdir, "e2fsdroid_fs_config")
+        val out = File(workdir, "canned_fs_config")
         val content = buildString {
             append("/ 0 2000 0755\n")
             for (line in lines) {

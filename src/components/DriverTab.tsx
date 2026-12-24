@@ -32,6 +32,9 @@ export function DriverTab({ profile, compressors, onProfileUpdated }: DriverTabP
   const [level, setLevel] = useState(9);
   const [utcTimestamp, setUtcTimestamp] = useState("");
   const [hwuiUseVulkan, setHwuiUseVulkan] = useState<"" | "true" | "false">("");
+  const [outputFs, setOutputFs] = useState<"auto" | "erofs" | "ext4">("auto");
+  const [ext4SizeMode, setExt4SizeMode] = useState<"tight" | "normal" | "roomy">("tight");
+  const [outputSparse, setOutputSparse] = useState<"auto" | "true" | "false">("auto");
 
   const [syncing, setSyncing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -128,6 +131,9 @@ export function DriverTab({ profile, compressors, onProfileUpdated }: DriverTabP
     fd.append("outputName", outputName.trim() || `vendor_a75_${profile.id}.img`);
     fd.append("compression", compression);
     fd.append("level", String(level));
+    fd.append("outputFs", outputFs);
+    fd.append("ext4SizeMode", ext4SizeMode);
+    if (outputSparse !== "auto") fd.append("outputSparse", outputSparse);
     if (utcTimestamp.trim()) fd.append("timestamp", utcTimestamp.trim());
     if (profile.id === "mesa" && hwuiUseVulkan) {
       fd.append("hwuiUseVulkan", hwuiUseVulkan);
@@ -374,6 +380,71 @@ export function DriverTab({ profile, compressors, onProfileUpdated }: DriverTabP
         </button>
         {advancedOpen && (
           <div className="mt-2 rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-semibold mb-1.5">Output filesystem</label>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { value: "auto", label: "Auto (ikut input)" },
+                    { value: "erofs", label: "EROFS (kompresi)" },
+                    { value: "ext4", label: "ext4 (tanpa kompresi)" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setOutputFs(opt.value)}
+                    className={`px-3 py-1.5 rounded-md text-xs font-semibold border transition-colors cursor-pointer disabled:opacity-50 ${
+                      outputFs === opt.value
+                        ? "bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]"
+                        : "bg-[var(--entry-bg)] text-[var(--fg)] border-[var(--border)] hover:bg-[var(--select-bg)]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {outputFs === "erofs" && (
+                <p className="mt-1 text-[11px] text-[var(--muted)]">
+                  Mengonversi ext4 ke EROFS terkompresi. Pastikan kernel &amp; fstab mendukung EROFS di /vendor.
+                </p>
+              )}
+            </div>
+
+            {outputFs !== "erofs" && (
+              <div>
+                <label className="block text-xs font-semibold mb-1">ext4 ukuran / headroom</label>
+                <select
+                  disabled={busy}
+                  value={ext4SizeMode}
+                  onChange={(e) => setExt4SizeMode(e.target.value as "tight" | "normal" | "roomy")}
+                  className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--entry-bg)] text-[var(--entry-fg)] text-xs"
+                >
+                  <option value="tight">Hemat (+2%, -m 0, inode ketat)</option>
+                  <option value="normal">Normal (+5%, -m 0)</option>
+                  <option value="roomy">Lega (+15%)</option>
+                </select>
+                <p className="mt-1 text-[11px] text-[var(--muted)]">
+                  ext4 tidak mendukung kompresi filesystem bawaan.
+                </p>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold mb-1">Sparse output (img2simg)</label>
+              <select
+                disabled={busy}
+                value={outputSparse}
+                onChange={(e) => setOutputSparse(e.target.value as "auto" | "true" | "false")}
+                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--entry-bg)] text-[var(--entry-fg)] text-xs"
+              >
+                <option value="auto">Ikut input</option>
+                <option value="true">Sparse (hapus ruang kosong)</option>
+                <option value="false">Raw</option>
+              </select>
+            </div>
+
             <div>
               <label className="block text-xs font-semibold mb-1">EROFS compression</label>
               <select
@@ -450,7 +521,8 @@ export function DriverTab({ profile, compressors, onProfileUpdated }: DriverTabP
             <div>
               <p className="text-sm font-semibold text-[var(--ok-fg)]">Ready: {result.outputName}</p>
               <p className="text-xs font-mono text-[var(--muted)]">
-                {result.inputFormat.toUpperCase()} · {formatBytes(result.outputSize)} ·{" "}
+                {result.inputFormat.toUpperCase()} &rarr; {result.outputFormat.toUpperCase()}
+                {result.outputSparse ? " (sparse)" : ""} · {formatBytes(result.outputSize)} ·{" "}
                 {result.overlaidCount} files · {result.propsReplaced} replaced, {result.propsAppended} appended
                 {result.selinuxRulesAdded > 0 ? ` · ${result.selinuxRulesAdded} SELinux rules` : ""}
               </p>
