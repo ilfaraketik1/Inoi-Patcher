@@ -25,39 +25,6 @@
 - Validasi otomatis: bilangan bulat **30–240 Hz**, unik, dan berurutan naik.
 - Kompresi/dekompresi blok LZ4 dengan verifikasi roundtrip serta mempertahankan ukuran partisi dan footer AVB.
 
-## GitHub Actions & Release Signing
-
-Repository ini memiliki dua workflow:
-
-- **`.github/workflows/android-apk.yml`** — berjalan pada `push` ke `main`, `pull_request`, atau `workflow_dispatch`. Mengambil payload terbaru Mesa & R54 melalui `scripts/fetch-payloads.sh`, mem-build `A75-Patcher.apk`, memverifikasi signature dengan `apksigner`, dan mengunggah artifact (`A75-Patcher.apk` + `SHA256SUMS.txt`).
-- **`.github/workflows/publish.yml`** — berjalan pada tag `v*`, `release: published`, atau `workflow_dispatch` (input `tag_name`, `release_name`, `prerelease`). Mem-build APK bertanda tangan dan menerbitkannya sebagai **GitHub Release publik** beserta `SHA256SUMS.txt`.
-
-### GitHub Secrets yang diperlukan
-
-Tambahkan secret berikut di **Settings → Secrets and variables → Actions** untuk signing rilis:
-
-| Secret | Keterangan |
-|---|---|
-| `KEYSTORE_BASE64` | Isi file keystore (`.jks` / `.keystore`) yang sudah di-encode Base64 |
-| `KEYSTORE_PASSWORD` | Password keystore |
-| `KEY_ALIAS` | Nama alias key di dalam keystore |
-| `KEY_PASSWORD` | Password key |
-
-Pada `android-apk.yml`, jika secret belum lengkap build akan fallback ke debug signing. Pada `publish.yml`, keempat secret wajib diisi.
-
-## Build Lokal
-
-### Android APK
-```bash
-chmod +x scripts/fetch-payloads.sh bin/Android/aarch64/* apk/gradlew
-./scripts/fetch-payloads.sh apk/app/src/main/assets/payload
-cd apk
-./gradlew --no-daemon assembleRelease
-# Output: apk/app/build/outputs/apk/release/app-release.apk
-```
-
-Catatan: Build APK di perangkat mendukung **raw EROFS** untuk tab Mesa/R54 (tanpa `simg2img`/`debugfs` arm64). Untuk image sparse atau `ext4`, gunakan mode web/Linux x86_64.
-
 ### Web App (Node.js 22)
 ```bash
 npm install
